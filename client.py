@@ -33,6 +33,7 @@ class ChatClient:
             self.root.iconphoto(False, icone_img)
         except:
             pass
+            
         try:
             self.root.update()
             hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
@@ -103,7 +104,6 @@ class ChatClient:
         self.c.execute("CREATE TABLE IF NOT EXISTS peer_sessions (contact TEXT PRIMARY KEY, k1 TEXT, k2 TEXT, msg_count INTEGER, start_time REAL)")
         self.conn.commit()
         
-        
         self.c.execute("SELECT contact, k1, k2, msg_count, start_time FROM peer_sessions")
         for row in self.c.fetchall():
             self.peer_sessions[row[0]] = {
@@ -115,7 +115,6 @@ class ChatClient:
             }
 
     def save_peer_session(self, target):
-        """Salva a chave de sessão E2EE no banco para não perder ao fechar o app"""
         if self.conn and target in self.peer_sessions and "k1" in self.peer_sessions[target]:
             s = self.peer_sessions[target]
             self.c.execute("REPLACE INTO peer_sessions (contact, k1, k2, msg_count, start_time) VALUES (?, ?, ?, ?, ?)", 
@@ -199,8 +198,8 @@ class ChatClient:
     def register(self):
         u = self.entry_user.get()
         p = self.entry_pass.get()
-        priv_bytes, pub_bytes = self.sec.generate_signature_keypair()
         
+        priv_bytes, pub_bytes = self.sec.generate_signature_keypair()
         self.local_k1 = os.urandom(32)
         self.local_k2 = os.urandom(32)
         
@@ -209,13 +208,13 @@ class ChatClient:
 
     def login(self):
         self.username = self.entry_user.get()
+        p = self.entry_pass.get()
         keys = self.get_local_keys(self.username)
         if keys:
             self.local_k1 = bytes.fromhex(keys[2])
             self.local_k2 = bytes.fromhex(keys[3])
-            self.send_data({"type": "login_request", "user": self.username})
+            self.send_data({"type": "login_request", "user": self.username, "pass": p})
         else:
-            p = self.entry_pass.get()
             priv_bytes, pub_bytes = self.sec.generate_signature_keypair()
             self.local_k1 = os.urandom(32)
             self.local_k2 = os.urandom(32)
@@ -250,11 +249,10 @@ class ChatClient:
                             
                     elif res["type"] == "login_ack":
                         if res["success"]: 
-                            # Inicializa o banco AQUI para carregar as chaves antes das mensagens offline chegarem
                             self.init_chat_db() 
                             self.root.after(0, self.setup_chat_ui)
                         else: 
-                            self.root.after(0, lambda: messagebox.showerror("Erro", "Login falhou."))
+                            self.root.after(0, lambda: messagebox.showerror("Erro", "Login falhou. Verifique sua senha."))
                         
                     elif res["type"] == "status_update":
                         self.all_users = res["all"]

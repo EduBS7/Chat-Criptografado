@@ -54,6 +54,7 @@ def handle_client(conn_socket, addr):
             for msg_str in msgs:
                 if not msg_str.strip(): continue
                 payload = json.loads(msg_str)
+                
                 if "ciphertext" in payload:
                     keys = client_sessions.get(conn_socket)
                     if not keys: continue
@@ -83,9 +84,9 @@ def handle_client(conn_socket, addr):
                 elif request["type"] == "login_request":
                     with sqlite3.connect("server_db.sqlite") as conn_db:
                         c = conn_db.cursor()
-                        c.execute("SELECT public_key FROM users WHERE username=?", (request["user"],))
+                        c.execute("SELECT public_key, password_hash FROM users WHERE username=?", (request["user"],))
                         row = c.fetchone()
-                        if row:
+                        if row and sec.verify_password(row[1], request.get("pass", "")):
                             nonce = secrets.token_hex(32)
                             pending_challenges[conn_socket] = {"user": request["user"], "nonce": nonce, "pub_key": row[0]}
                             secure_send(conn_socket, {"type": "login_challenge", "nonce": nonce})
@@ -99,7 +100,6 @@ def handle_client(conn_socket, addr):
                         secure_send(conn_socket, {"type": "login_ack", "success": True})
                         broadcast_status()
                         
-                    
                         with db_lock:
                             with sqlite3.connect("server_db.sqlite") as conn_db:
                                 c = conn_db.cursor()
