@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import time
+import random
 from datetime import datetime
 import tkinter as tk
 from tkinter import messagebox
@@ -101,24 +102,26 @@ class ChatClient:
         self.conn = sqlite3.connect(db_name, check_same_thread=False)
         self.c = self.conn.cursor()
         self.c.execute("CREATE TABLE IF NOT EXISTS local_history (contact TEXT, sender TEXT, timestamp TEXT, iv TEXT, ct TEXT, mac TEXT)")
-        self.c.execute("CREATE TABLE IF NOT EXISTS peer_sessions (contact TEXT PRIMARY KEY, k1 TEXT, k2 TEXT, msg_count INTEGER, start_time REAL)")
+        self.c.execute("CREATE TABLE IF NOT EXISTS peer_sessions (contact TEXT PRIMARY KEY, k1 TEXT, k2 TEXT, msg_count INTEGER, start_time REAL, expiration_time INTEGER, expiration_msg_count INTEGER)")
         self.conn.commit()
         
-        self.c.execute("SELECT contact, k1, k2, msg_count, start_time FROM peer_sessions")
+        self.c.execute("SELECT contact, k1, k2, msg_count, start_time, expiration_time, expiration_msg_count FROM peer_sessions")
         for row in self.c.fetchall():
             self.peer_sessions[row[0]] = {
                 "k1": bytes.fromhex(row[1]),
                 "k2": bytes.fromhex(row[2]),
                 "msg_count": row[3],
                 "start_time": row[4],
+                "expiration_time": row[5] if row[5] else random.randint(1800, 3600),
+                "expiration_msg_count": row[6] if row[6] else random.randint(50, 100),
                 "auth": True
             }
 
     def save_peer_session(self, target):
         if self.conn and target in self.peer_sessions and "k1" in self.peer_sessions[target]:
             s = self.peer_sessions[target]
-            self.c.execute("REPLACE INTO peer_sessions (contact, k1, k2, msg_count, start_time) VALUES (?, ?, ?, ?, ?)", 
-                           (target, s["k1"].hex(), s["k2"].hex(), s.get("msg_count", 0), s.get("start_time", time.time())))
+            self.c.execute("REPLACE INTO peer_sessions (contact, k1, k2, msg_count, start_time, expiration_time, expiration_msg_count) VALUES (?, ?, ?, ?, ?, ?, ?)", 
+                           (target, s["k1"].hex(), s["k2"].hex(), s.get("msg_count", 0), s.get("start_time", time.time()), s.get("expiration_time", 3600), s.get("expiration_msg_count", 100)))
             self.conn.commit()
 
     def setup_login_ui(self):
@@ -273,7 +276,16 @@ class ChatClient:
                         self.handle_peer_auth_req(res)
                         
                     elif res["type"] == "e2ee_auth_res": 
-                        self.peer_sessions[res["sender"]]["auth"] = True
+                        sender = res["sender"]
+                        nonce_to_verify = self.peer_sessions[sender].get("nonce")
+                        if sender in self.peer_pub_keys and nonce_to_verify:
+                            if self.sec.verify_signature(bytes.fromhex(self.peer_pub_keys[sender]), bytes.fromhex(res["signature"]), bytes.fromhex(nonce_to_verify)):
+                                self.peer_sessions[sender]["auth"] = True
+                            else:
+                                messagebox.showerror("Erro de Autenticação", f"Falha ao verificar identidade de {sender}. Comunicação rejeitada por segurança.")
+                                del self.peer_sessions[sender]
+                        else:
+                            messagebox.showerror("Erro", f"Erro ao verificar assinatura de {sender}.")
                         
                     elif res["type"] == "msg": 
                         self.handle_incoming_msg(res)
@@ -299,7 +311,10 @@ class ChatClient:
     def init_e2ee(self, target):
         priv, pub = self.sec.generate_dh_keypair()
         salt = os.urandom(16)
-        self.peer_sessions[target] = {"dh_priv": priv, "salt": salt, "auth": False, "msg_count": 0, "start_time": time.time()}
+        # Randomização de expiração: 30-60 minutos ou 50-100 mensagens
+        expiration_time = random.randint(1800, 3600)  # 30-60 min em segundos
+        expiration_msg_count = random.randint(50, 100)
+        self.peer_sessions[target] = {"dh_priv": priv, "salt": salt, "auth": False, "msg_count": 0, "start_time": time.time(), "expiration_time": expiration_time, "expiration_msg_count": expiration_msg_count}
         self.save_peer_session(target)
         self.send_data({"type": "e2ee_handshake_init", "sender": self.username, "recipient": target, "pub_key": pub.hex(), "salt": salt.hex()})
 
@@ -308,7 +323,10 @@ class ChatClient:
         priv, pub = self.sec.generate_dh_keypair()
         shared = self.sec.compute_shared_secret(priv, bytes.fromhex(res["pub_key"]))
         k1, k2 = self.sec.derive_keys_hkdf(shared, bytes.fromhex(res["salt"]))
-        self.peer_sessions[target] = {"k1": k1, "k2": k2, "auth": False, "msg_count": 0, "start_time": time.time()}
+        # Randomização de expiração: 30-60 minutos ou 50-100 mensagens
+        expiration_time = random.randint(1800, 3600)  # 30-60 min em segundos
+        expiration_msg_count = random.randint(50, 100)
+        self.peer_sessions[target] = {"k1": k1, "k2": k2, "auth": False, "msg_count": 0, "start_time": time.time(), "expiration_time": expiration_time, "expiration_msg_count": expiration_msg_count}
         self.save_peer_session(target)
         
         self.send_data({"type": "e2ee_handshake_res", "sender": self.username, "recipient": target, "pub_key": pub.hex()})
@@ -322,6 +340,7 @@ class ChatClient:
             s = self.peer_sessions[target]
             shared = self.sec.compute_shared_secret(s["dh_priv"], bytes.fromhex(res["pub_key"]))
             s["k1"], s["k2"] = self.sec.derive_keys_hkdf(shared, s["salt"])
+            # Mantém randomização de expiração já definida em init_e2ee
             self.save_peer_session(target)
             
             nonce = secrets.token_hex(16)
@@ -338,8 +357,11 @@ class ChatClient:
     def check_e2ee_expiration(self, target):
         s = self.peer_sessions[target]
         elapsed_time = time.time() - s.get("start_time", 0)
+        # Usa limites randomizados (30-60 min) ou (50-100 mensagens)
+        max_time = s.get("expiration_time", 3600)  # fallback para 60 min
+        max_msg = s.get("expiration_msg_count", 100)  # fallback para 100 msg
         
-        if s.get("msg_count", 0) >= 100 or elapsed_time >= 3600:
+        if s.get("msg_count", 0) >= max_msg or elapsed_time >= max_time:
             self.init_e2ee(target)
             return True
         return False
